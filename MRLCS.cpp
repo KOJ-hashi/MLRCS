@@ -1,0 +1,461 @@
+#include "MLRCS.hpp"
+#include "CANManager.h"
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+
+static constexpr uint16_t LAN_PORT = 4001;
+static constexpr size_t LAN_HEADER_SIZE = 14;
+static constexpr size_t LAN_MAX_PAYLOAD = 1200;
+
+const char* ODOMETRY_MULTICAST_GROUP = "239.0.0.1";
+
+static_assert(sizeof(GamepadData) == 16,"GamepadData size must be 16 byte");
+static_assert(sizeof(Pose) == 12,"Pose size must be 12 byte");
+
+MLRCS::MLRCS(const char* toIP, const char* meIP)
+    : destinationIP(toIP), myIP(meIP) {
+}
+
+int MLRCS::init(){
+    net.set_dhcp(false);//ネットワーク設定
+    if(net.set_network(myIP, myNetMask, "") != 0){
+        printf("NetWorl_Setting_Error\n");
+        return -1;
+    }
+
+
+    if (net.connect() != 0){
+        printf("network connection Error\n");
+        return -1;
+    } else {
+        printf("network connection success\n");
+    }
+
+    if(udp.open(&net) != 0){
+        printf("UDP_Opne_Error\n");
+        net.disconnect();
+        return -1;
+    }
+
+    if(udp.bind(receivePort) != 0){
+        printf("UDP_Bind_Error\n");
+        udp.close();
+        net.disconnect();
+        return -1;
+    }
+
+    lan1.configure(&udp,destinationIP,LAN_PORT,1);
+    lan2.configure(&udp,destinationIP,LAN_PORT,1);
+    lan3.configure(&udp,destinationIP,LAN_PORT,1);
+
+    destination.set_ip_address(destinationIP);
+    destination.set_port(destinationPort);
+
+    dataMutex.lock();
+    connected = false;
+    safetyStopped = true;
+    memset(&control_data, 0 ,sizeof(GamepadData));
+    currentButtons = 0;
+    previousButtons = 0;
+    dataMutex.unlock();
+
+    t_.start();
+
+    if(receiveThread.start(callback(this, &MLRCS::receive)) != osOK){
+        printf("Receive_Thread_Error");
+        udp.close();
+        net.disconnect();
+        return -1;
+    }
+    if(watchdogThread.start(callback(this,&MLRCS::watchdog)) != osOK){
+        printf("Watchdog_Thread_Error\n");
+        udp.close();
+        net.disconnect();
+        return -1;
+    }
+    return 1;
+}
+
+void MLRCS::update(){
+    dataMutex.lock();
+    previousButtons = currentButtons;
+    currentButtons = control_data.buttons.value;
+    dataMutex.unlock();
+}
+
+bool MLRCS::buttonPressed(Controller controller, Button button) {
+    uint32_t mask = 1UL << static_cast<uint8_t>(button);
+
+    dataMutex.lock();
+    bool result = (currentButtons & mask) != 0;
+    dataMutex.unlock();
+    return result;
+}
+
+bool MLRCS::buttonTriggered(Controller controller, Button button) {
+    uint32_t mask = 1UL << static_cast<uint8_t>(button);
+    dataMutex.lock();
+    bool result = (currentButtons & mask) && !(previousButtons & mask);
+    dataMutex.unlock();
+
+    return result;
+}
+
+bool MLRCS::buttonReleased(Controller controller, Button button) {
+    uint32_t mask = 1UL << static_cast<uint8_t>(button);
+
+    dataMutex.lock();
+    bool result = !(currentButtons & mask) && (previousButtons & mask);
+    dataMutex.unlock();
+    return result;
+}
+
+void MLRCS::multicastOdometry(float odom[3]) {
+    char buffer[13];
+    buffer[0] = PacketType::ODOMETRY_DATA;
+    memcpy(buffer + 1, odom, sizeof(float) * 3);
+
+    SocketAddress multicast_addr;
+    multicast_addr.set_ip_address(ODOMETRY_MULTICAST_GROUP);
+    multicast_addr.set_port(destinationPort);
+
+    udp.sendto(multicast_addr, buffer, sizeof(buffer));
+}
+
+void MLRCS::sendResetCommandToOdom(const char* odom_ip) {
+    CommandPacket packet;
+    packet.command = 1;
+
+    SocketAddress addr;
+    addr.set_ip_address(odom_ip);
+    addr.set_port(commandPort);
+
+    udp.sendto(addr, &packet, sizeof(packet));
+}
+
+void MLRCS::send_tof_correction(const char* odom_ip,int enable) {
+    CommandPacket packet;
+    packet.command = enable;
+
+    SocketAddress addr;
+    addr.set_ip_address(odom_ip);
+    addr.set_port(commandPort);
+
+    udp.sendto(addr, &packet, sizeof(packet));
+}
+
+int MLRCS::startOdometryReceiver() {
+    if (net.get_connection_status() != NSAPI_STATUS_GLOBAL_UP) {
+        printf("Error: Network not connected\n");
+        return -1;
+    }
+    return odomReceiveThread.start(callback(this, &MLRCS::_odom_receive_task));
+}
+
+void MLRCS::_odom_receive_task() {
+
+    if(odom_socket.open(&net) != 0){
+        printf("Odometry UPD_NOT_OPEN\n");
+        return;
+    }
+    if(odom_socket.bind(destinationPort) != 0){
+        printf("Odometry UDP_Bind_error\n");
+        odom_socket.close();
+        return;
+    }
+
+    if(odom_socket.join_multicast_group(SocketAddress(ODOMETRY_MULTICAST_GROUP)) !=0) {
+        printf("Multicast_setting_error\n");
+        odom_socket.close();
+        return;
+    }
+
+    char buffer[13];
+    SocketAddress sender;
+
+    while(true) {
+        auto result = odom_socket.recvfrom(&sender, buffer, sizeof(buffer));
+
+        if (result == 13 && buffer[0] == PacketType::ODOMETRY_DATA) {
+            dataMutex.lock();
+            memcpy(&current_pose, buffer + 1, sizeof(Pose));
+            dataMutex.unlock();
+        }
+    }
+}
+
+EthernetInterface* MLRCS::get_net_interface() {
+    return &net;
+}
+
+void MLRCS::receive() {
+
+    SocketAddress source;
+    char buffer[LAN_MAX_PAYLOAD + 2];
+
+    while (true){
+        int result = udp.recvfrom(&source, buffer, sizeof(buffer));
+
+        if (result > 0){
+            uint8_t type = buffer[0];
+
+            if (type == PacketType::GAMEPAD_DATA && result == sizeof(GamepadData) + 1) {
+                dataMutex.lock();
+                memcpy(&control_data, buffer + 1, sizeof(GamepadData));
+                t_.reset();
+                connected = true;
+                safetyStopped = false;
+                dataMutex.unlock();
+            }
+            else if (type == PacketType::SERIAL_TX && result > 2) {
+                const uint8_t channel_id = static_cast<uint8_t>(buffer[1]);
+                const uint8_t* payload = reinterpret_cast<const uint8_t*>(buffer + 2);
+                const size_t payload_length = static_cast<size_t>(result - 2);
+                if (channel_id == 1) {
+                    lan1.receive(payload, payload_length);
+                }
+            }
+            else if (type == PacketType::PING && result == 9) {
+                buffer[0] = PacketType::PONG;
+                udp.sendto(destination, buffer, result);
+            }
+        }
+    }
+}
+
+int16_t MLRCS::getAxis(Controller controller,Axis axis){
+    dataMutex.lock();
+    int16_t value = control_data.axes[static_cast<uint8_t>(axis)];
+    dataMutex.unlock();
+    return value;
+}
+
+void MLRCS::setSafetyStop(bool enable){
+    dataMutex.lock();
+    safetyStopEnabled = enable;
+
+    if(!enable){
+        safetyStopped = false;
+    }else if(! connected){
+        safetyStopped = true;
+    }
+    dataMutex.unlock();
+}
+
+bool MLRCS::isConnected(){
+    dataMutex.lock();
+    bool state = connected;
+    dataMutex.unlock();
+    return state;
+}
+
+bool MLRCS::isSafetyStopped() {
+    dataMutex.lock();
+    bool state = safetyStopped;
+    dataMutex.unlock();
+    return state;
+}
+
+void MLRCS::watchdog(){
+    while(true){
+        ThisThread::sleep_for(10);
+        dataMutex.lock();
+        if(t_.read_ms() > 100){
+            connected = false;
+            if(safetyStopEnabled){
+                safetyStopped = true;
+            }
+            memset(&control_data,0,sizeof(GamepadData));
+            t_.reset();
+        }
+        dataMutex.unlock();
+    }
+}
+
+uint32_t MLRCS::getButtonMask(){
+    dataMutex.lock();
+    uint32_t value = control_data.buttons.value;
+    dataMutex.unlock();
+    return value;
+}
+
+GamepadData MLRCS::getGamepadData(){
+    dataMutex.lock();
+    GamepadData data = control_data;
+    dataMutex.unlock();
+    return data;
+}
+
+Pose MLRCS::getPose(){
+    dataMutex.lock();
+    Pose pose = current_pose;
+    dataMutex.unlock();
+    return pose;
+}
+
+
+
+LANChannel::LANChannel(uint8_t channel):channel_id(channel),sequence(0){}
+
+size_t LANChannel::receive(const uint8_t* data, size_t length) {
+    if (data == nullptr || length == 0 || length > RX_MAX_PAYLOAD) {
+        return 0;
+    }
+
+    rx_mutex.lock();
+    if (rx_count == RX_QUEUE_CAPACITY) {
+        rx_queue[rx_tail].length = 0;
+        rx_queue[rx_tail].offset = 0;
+        rx_tail = (rx_tail + 1) % RX_QUEUE_CAPACITY;
+        rx_count--;
+    }
+
+    RxMessage& message = rx_queue[rx_head];
+    memcpy(message.data, data, length);
+    message.length = length;
+    message.offset = 0;
+    rx_head = (rx_head + 1) % RX_QUEUE_CAPACITY;
+    rx_count++;
+    rx_mutex.unlock();
+    return length;
+}
+
+size_t LANChannel::available() {
+    rx_mutex.lock();
+    size_t length = 0;
+    if (rx_count > 0) {
+        const RxMessage& message = rx_queue[rx_tail];
+        length = message.length - message.offset;
+    }
+    rx_mutex.unlock();
+    return length;
+}
+
+size_t LANChannel::read(uint8_t* data, size_t capacity) {
+    if (data == nullptr || capacity == 0) {
+        return 0;
+    }
+
+    rx_mutex.lock();
+    if (rx_count == 0) {
+        rx_mutex.unlock();
+        return 0;
+    }
+
+    RxMessage& message = rx_queue[rx_tail];
+    const size_t remaining = message.length - message.offset;
+    const size_t length = capacity < remaining ? capacity : remaining;
+    memcpy(data, message.data + message.offset, length);
+    message.offset += length;
+    if (message.offset == message.length) {
+        message.length = 0;
+        message.offset = 0;
+        rx_tail = (rx_tail + 1) % RX_QUEUE_CAPACITY;
+        rx_count--;
+    }
+    rx_mutex.unlock();
+    return length;
+}
+
+size_t LANChannel::read(char* data, size_t capacity) {
+    return read(reinterpret_cast<uint8_t*>(data), capacity);
+}
+
+void LANChannel::configure(UDPSocket * socket,const char* ip,uint16_t port,uint8_t source){
+    udp = socket;
+    lan_destination.set_ip_address(ip);
+    lan_destination.set_port(port);
+    source_id = source;
+}
+
+
+size_t LANChannel::write(
+    const uint8_t* data,
+    size_t length
+) {
+    if (udp == nullptr || data == nullptr) {
+        return 0;
+    }
+
+    if (length == 0 || length > LAN_MAX_PAYLOAD) {
+        return 0;
+    }
+
+    uint8_t buffer[LAN_HEADER_SIZE + LAN_MAX_PAYLOAD];
+
+    // Magic
+    buffer[0] = 'R';
+    buffer[1] = 'L';
+    buffer[2] = 'A';
+    buffer[3] = 'N';
+
+    // Header
+    buffer[4] = 1;
+    buffer[5] = channel_id;
+    buffer[6] = source_id;
+    buffer[7] = 0;
+
+    // Sequence (Big Endian)
+    uint32_t seq = sequence++;
+
+    buffer[8]  = (seq >> 24) & 0xFF;
+    buffer[9]  = (seq >> 16) & 0xFF;
+    buffer[10] = (seq >> 8) & 0xFF;
+    buffer[11] = seq & 0xFF;
+
+    // Payload Length (Big Endian)
+    buffer[12] = (length >> 8) & 0xFF;
+    buffer[13] = length & 0xFF;
+
+    // Payload
+    memcpy(buffer + LAN_HEADER_SIZE, data, length);
+
+    // UDP Send
+    int result = udp->sendto(
+        lan_destination,
+        buffer,
+        LAN_HEADER_SIZE + length
+    );
+
+    if (result != LAN_HEADER_SIZE + length) {
+        return 0;
+    }
+
+    return length;
+}
+
+
+// Formatted write
+size_t LANChannel::write(const char* format, ...) {
+    if (format == nullptr) {
+        return 0;
+    }
+
+    char buffer[LAN_MAX_PAYLOAD + 1];
+
+    va_list args;
+    va_start(args, format);
+
+    int length = vsnprintf(
+        buffer,
+        sizeof(buffer),
+        format,
+        args
+    );
+
+    va_end(args);
+
+    if (length <= 0) {
+        return 0;
+    }
+
+    if (length > LAN_MAX_PAYLOAD) {
+        length = LAN_MAX_PAYLOAD;
+    }
+
+    return write(
+        reinterpret_cast<const uint8_t*>(buffer),
+        length
+    );
+}
