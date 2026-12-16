@@ -13,9 +13,29 @@ const char* ODOMETRY_MULTICAST_GROUP = "239.0.0.1";
 static_assert(sizeof(GamepadData) == 16,"GamepadData size must be 16 byte");
 static_assert(sizeof(Pose) == 12,"Pose size must be 12 byte");
 
+class CANForwarder : public CANReceiver{
+public:
+CANForwarder(uint16_t id,LANChannel& lan)
+    :can_id(id),lan_channel(lan){}
+bool handle_message(const CANMessage& msg) override{
+    if(msg.id != can_id){
+        return false;
+    }
+    lan_channel.write(
+        reinterpret_cast<const uint8_t*>(msg.data),
+        msg.len
+    );
+    return true;
+}
+    private:
+    uint16_t can_id;
+    LANChannel& lan_channel;
+};
+
+
 MLRCS::MLRCS(const char* toIP, const char* meIP)
     : destinationIP(toIP), myIP(meIP) {
-}
+    }
 
 int MLRCS::init(){
     net.set_dhcp(false);//ネットワーク設定
@@ -46,8 +66,8 @@ int MLRCS::init(){
     }
 
     lan1.configure(&udp,destinationIP,LAN_PORT,1);
-    lan2.configure(&udp,destinationIP,LAN_PORT,1);
-    lan3.configure(&udp,destinationIP,LAN_PORT,1);
+    lan2.configure(&udp,destinationIP,LAN_PORT,2);
+    lan3.configure(&udp,destinationIP,LAN_PORT,3);
 
     destination.set_ip_address(destinationIP);
     destination.set_port(destinationPort);
@@ -123,6 +143,25 @@ void MLRCS::multicastOdometry(float odom[3]) {
     udp.sendto(multicast_addr, buffer, sizeof(buffer));
 }
 
+bool MLRCS::sendAuditMessage(const char* message) {
+    if (message == nullptr || message[0] == '\0') return false;
+    SocketAddress addr;
+    addr.set_ip_address(destinationIP);
+    addr.set_port(4002);
+    const size_t length = strlen(message);
+    return udp.sendto(addr, message, length) == static_cast<int>(length);
+}
+
+bool MLRCS::sendAuditPID(float x, float y, float yaw) {
+    char payload[96];
+    const int length = snprintf(payload, sizeof(payload), "PID,%.3f,%.3f,%.3f", x, y, yaw);
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(payload)) return false;
+    return sendAuditMessage(payload);
+}
+
+bool MLRCS::sendAuditEstop(bool pressed) {
+    return sendAuditMessage(pressed ? "ESTOP,1" : "ESTOP,0");
+}
 void MLRCS::sendResetCommandToOdom(const char* odom_ip) {
     CommandPacket packet;
     packet.command = 1;
@@ -218,7 +257,8 @@ void MLRCS::receive() {
             }
             else if (type == PacketType::PING && result == 9) {
                 buffer[0] = PacketType::PONG;
-                udp.sendto(destination, buffer, result);
+                // Reply to the sender address and port of the ping packet.
+                udp.sendto(source, buffer, result);
             }
         }
     }
@@ -292,6 +332,39 @@ Pose MLRCS::getPose(){
     Pose pose = current_pose;
     dataMutex.unlock();
     return pose;
+}
+
+bool MLRCS::sat_rev(CAN& can,uint16_t can_id, uint8_t channel){
+    //転送先LANチャンネルを選択
+    LANChannel* lan = nullptr;
+    switch(channel){
+        case 1: lan = &lan1;break;
+        case 2: lan = &lan2;break;
+        case 3: lan = &lan3;break;
+        default: return false;
+    }
+    //既存のCANManagerを検索
+    CANManager* manager = nullptr;
+    for(auto& bus : canBuses){
+        if(bus.can ==&can){
+            manager = bus.manager;
+            break;
+        }
+    }
+    //managerが見つからなかったら新規作成
+    if(manager == nullptr){
+        manager = new CANManager(can);
+        canBuses.push_back({
+            &can,
+            manager
+        });
+    }
+    //CAN IDに対応する転送処理を登録
+    CANForwarder* receiver = new CANForwarder(can_id,*lan);
+
+    manager ->add_receiver(receiver);
+    canReceivers.push_back(receiver);
+    return true;
 }
 
 
@@ -383,6 +456,7 @@ size_t LANChannel::write(
     }
 
     uint8_t buffer[LAN_HEADER_SIZE + LAN_MAX_PAYLOAD];
+    tx_mutex.lock();
 
     // Magic
     buffer[0] = 'R';
@@ -417,6 +491,7 @@ size_t LANChannel::write(
         buffer,
         LAN_HEADER_SIZE + length
     );
+    tx_mutex.unlock();
 
     if (result != LAN_HEADER_SIZE + length) {
         return 0;
