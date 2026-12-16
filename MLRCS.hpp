@@ -4,9 +4,11 @@
 #include "mbed.h"
 #include "EthernetInterface.h"
 #include "rtos.h"
+#include "CANManager.h"
 
 #include <cstdint>
 #include <cstddef>
+#include <vector>
 
 
 enum PacketType : uint8_t {
@@ -154,6 +156,7 @@ class LANChannel{
         size_t rx_tail = 0;
         size_t rx_count = 0;
         Mutex rx_mutex;
+        Mutex tx_mutex;
 };
 
 class MLRCS {
@@ -175,6 +178,9 @@ public:
 
     //odometry
     void multicastOdometry(float odom[3]);
+    bool sendAuditMessage(const char* message);
+    bool sendAuditPID(float x, float y, float yaw);
+    bool sendAuditEstop(bool pressed);
 
     int startOdometryReceiver();
     void sendResetCommandToOdom(const char* odom_ip);
@@ -186,12 +192,22 @@ public:
     LANChannel lan2{2};
     LANChannel lan3{3};
 
+    //下位マイコン→サーバー
+    bool sat_rev(CAN& can,uint16_t can_id, uint8_t channel);
+
     //ERS
     void setSafetyStop(bool enable);
     bool isConnected();
     bool isSafetyStopped();
 
 private:
+    struct CANBusEntry{
+        CAN* can;
+        CANManager* manager;
+    };
+
+    std::vector<CANBusEntry> canBuses;
+    std::vector<CANReceiver*> canReceivers;
     const char* destinationIP;
     const uint16_t destinationPort = 4000;
     const char* myIP;
