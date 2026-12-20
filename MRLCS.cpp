@@ -88,6 +88,8 @@ int MLRCS::init(){
         net.disconnect();
         return -1;
     }
+    // PING/PONGと操作パケットを遅延させないよう、UDP受信を高優先度で処理する。
+    receiveThread.set_priority(osPriorityHigh);
     if(watchdogThread.start(callback(this,&MLRCS::watchdog)) != osOK){
         printf("Watchdog_Thread_Error\n");
         udp.close();
