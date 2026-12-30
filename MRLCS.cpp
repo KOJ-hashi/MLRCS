@@ -5,12 +5,19 @@
 #include <cstring>
 
 static constexpr uint16_t LAN_PORT = 4001;
-static constexpr size_t LAN_HEADER_SIZE = 14;
-static constexpr size_t LAN_MAX_PAYLOAD = 1200;
+
+// TOP(F767ZI)の受信確認LED。PE_10 = main.cppのled1と同じピン。
+static DigitalOut sat_rx_led(PE_10, 0);
+static Timeout sat_rx_led_off;
+
+static void turn_off_sat_rx_led()
+{
+    sat_rx_led = 0;
+}
 
 const char* ODOMETRY_MULTICAST_GROUP = "239.0.0.1";
 
-static_assert(sizeof(GamepadData) == 16,"GamepadData size must be 16 byte");
+static_assert(sizeof(GamepadData) == 20,"GamepadData size must be 20 byte");
 static_assert(sizeof(Pose) == 12,"Pose size must be 12 byte");
 
 class CANForwarder : public CANReceiver{
@@ -21,6 +28,13 @@ bool handle_message(const CANMessage& msg) override{
     if(msg.id != can_id){
         return false;
     }
+
+    // CAN ID 0x310を受信し、LAN転送処理に入ったことをLEDで表示する。
+    // Timeoutで100ms後に消灯するため、受信のたびに短く点滅する。
+    sat_rx_led = 1;
+    sat_rx_led_off.detach();
+    sat_rx_led_off.attach(&turn_off_sat_rx_led, 0.1f);
+
     lan_channel.write(
         reinterpret_cast<const uint8_t*>(msg.data),
         msg.len
@@ -241,9 +255,16 @@ void MLRCS::receive() {
         if (result > 0){
             uint8_t type = buffer[0];
 
-            if (type == PacketType::GAMEPAD_DATA && result == sizeof(GamepadData) + 1) {
+            if (type == PacketType::GAMEPAD_DATA &&
+                (result == sizeof(GamepadData) + 1 || result == 17)) {
                 dataMutex.lock();
-                memcpy(&control_data, buffer + 1, sizeof(GamepadData));
+                if (result == sizeof(GamepadData) + 1) {
+                    memcpy(&control_data, buffer + 1, sizeof(GamepadData));
+                } else {
+                    // 旧形式（L2/R2の割合なし）との互換性を維持する。
+                    memset(&control_data, 0, sizeof(GamepadData));
+                    memcpy(&control_data, buffer + 1, 16);
+                }
                 t_.reset();
                 connected = true;
                 safetyStopped = false;
@@ -255,6 +276,28 @@ void MLRCS::receive() {
                 const size_t payload_length = static_cast<size_t>(result - 2);
                 if (channel_id == 1) {
                     lan1.receive(payload, payload_length);
+                }
+            }
+            else if (type == PacketType::ROBOT_COMMAND && result > 1) {
+                // 監査UIからの非常停止・解除。許可した命令だけを受ける。
+                char command[LAN_MAX_PAYLOAD + 1] = {};
+                size_t length = static_cast<size_t>(result - 1);
+                if (length > LAN_MAX_PAYLOAD) length = LAN_MAX_PAYLOAD;
+                memcpy(command, buffer + 1, length);
+                command[length] = '\0';
+
+                if (strstr(command, "CMD_ESTOP") != nullptr) {
+                    dataMutex.lock();
+                    auditEmergencyStop = true;
+                    dataMutex.unlock();
+                    printf("[AUDIT UI] CMD_ESTOP received\n");
+                    sendAuditEstop(true);
+                } else if (strstr(command, "CMD_CLEAR_ESTOP") != nullptr) {
+                    dataMutex.lock();
+                    auditEmergencyStop = false;
+                    dataMutex.unlock();
+                    printf("[AUDIT UI] CMD_CLEAR_ESTOP received\n");
+                    sendAuditEstop(false);
                 }
             }
             else if (type == PacketType::PING && result == 9) {
@@ -269,6 +312,13 @@ void MLRCS::receive() {
 int16_t MLRCS::getAxis(Controller controller,Axis axis){
     dataMutex.lock();
     int16_t value = control_data.axes[static_cast<uint8_t>(axis)];
+    dataMutex.unlock();
+    return value;
+}
+
+uint16_t MLRCS::getTrigger(Controller controller, Trigger trigger){
+    dataMutex.lock();
+    uint16_t value = control_data.triggers[static_cast<uint8_t>(trigger)];
     dataMutex.unlock();
     return value;
 }
@@ -295,6 +345,13 @@ bool MLRCS::isConnected(){
 bool MLRCS::isSafetyStopped() {
     dataMutex.lock();
     bool state = safetyStopped;
+    dataMutex.unlock();
+    return state;
+}
+
+bool MLRCS::isAuditEmergencyStopped() {
+    dataMutex.lock();
+    bool state = auditEmergencyStop;
     dataMutex.unlock();
     return state;
 }
@@ -457,8 +514,8 @@ size_t LANChannel::write(
         return 0;
     }
 
-    uint8_t buffer[LAN_HEADER_SIZE + LAN_MAX_PAYLOAD];
     tx_mutex.lock();
+    uint8_t *buffer = tx_buffer;
 
     // Magic
     buffer[0] = 'R';
