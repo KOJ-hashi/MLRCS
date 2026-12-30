@@ -10,13 +10,17 @@
 #include <cstddef>
 #include <vector>
 
+static constexpr size_t LAN_HEADER_SIZE = 14;
+static constexpr size_t LAN_MAX_PAYLOAD = 1200;
+
 
 enum PacketType : uint8_t {
     GAMEPAD_DATA = 1,
     PING = 2,
     PONG = 3,
     ODOMETRY_DATA = 4,
-    SERIAL_TX = 6
+    SERIAL_TX = 6,
+    ROBOT_COMMAND = 7
 };
 
 //contoller
@@ -29,6 +33,11 @@ enum class Axis : uint8_t{
     LY = 1,
     RX = 2,
     RY = 3,
+};
+
+enum class Trigger : uint8_t{
+    L2 = 0,
+    R2 = 1,
 };
 
 enum class Button : uint8_t{
@@ -100,6 +109,7 @@ struct GamepadData {
     uint32_t timestamp;
     int16_t axes[4];
     ButtonBitmap buttons;
+    uint16_t triggers[2]; // L2/R2: 0-1000 (0-100%)
 } __attribute__((packed));
 
 #ifndef STRUCT_POSE_DEFINED
@@ -138,7 +148,7 @@ class LANChannel{
         uint8_t source_id);
 
     private:
-        static constexpr size_t RX_MAX_PAYLOAD = 1200;
+        static constexpr size_t RX_MAX_PAYLOAD = LAN_MAX_PAYLOAD;
         static constexpr size_t RX_QUEUE_CAPACITY = 4;
         struct RxMessage {
             uint8_t data[RX_MAX_PAYLOAD]{};
@@ -155,6 +165,9 @@ class LANChannel{
         size_t rx_head = 0;
         size_t rx_tail = 0;
         size_t rx_count = 0;
+        // CAN/EventQueueスレッドのスタックを圧迫しないよう、送信バッファを
+        // ローカル変数ではなくLANChannel自身に持たせる。
+        uint8_t tx_buffer[LAN_HEADER_SIZE + LAN_MAX_PAYLOAD]{};
         Mutex rx_mutex;
         Mutex tx_mutex;
 };
@@ -170,6 +183,7 @@ public:
     //controller
     void update();
     int16_t  getAxis(Controller controller, Axis axis);
+    uint16_t getTrigger(Controller controller, Trigger trigger);
     bool buttonPressed(Controller controller,Button button);
     bool buttonTriggered(Controller controller,Button button);
     bool buttonReleased(Controller controller,Button button);
@@ -199,6 +213,7 @@ public:
     void setSafetyStop(bool enable);
     bool isConnected();
     bool isSafetyStopped();
+    bool isAuditEmergencyStopped();
 
 private:
     struct CANBusEntry{
@@ -232,6 +247,7 @@ private:
     bool safetyStopEnabled = true;
     bool connected = false;
     bool safetyStopped = true;
+    bool auditEmergencyStop = false;
 
     void receive();
     void _odom_receive_task();
